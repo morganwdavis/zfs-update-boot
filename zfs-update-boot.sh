@@ -1,11 +1,12 @@
 #!/bin/sh
 #
-# dtl-bin/zfs-update-boot.sh - Inspect and safely update GPT boot code on FreeBSD.
+# zfs-update-boot.sh - Inspect and safely update GPT boot code on FreeBSD.
 # For FreeBSD 14+, amd64 and arm64 GPT systems.
 #
-# Never formats a partition unless --init-esp is given (the only destructive
-# op is newfs_msdos on an unmountable ESP). Default actions only ever copy
-# two loader files onto an existing FAT ESP (backed up first) and write
+# Never formats a partition unless --init-esp is given AND fstyp(8) finds no
+# filesystem on it (a blank ESP, e.g. after copying a partition table to a
+# replacement disk). Default actions only copy two loader files onto an
+# existing FAT ESP (backed up to /var/backups first) and write
 # freebsd-boot/pmbr bootcode via gpart(8). Pool/data partitions untouched.
 #
 # EFI updates go in place (writes through /boot/efi if already mounted, else
@@ -13,10 +14,10 @@
 # --init-esp is amd64-only since arm64 ESPs may also hold board firmware/DTBs.
 #
 # Run as root. --dry-run previews everything and writes nothing. Color is
-# used on a real terminal only (set NO_COLOR=1 to disable). A failed write or
-# verify makes the run end "Done, with failures" and exit 1.
+# used on a real terminal only (set NO_COLOR=1 to disable). Exit 1 if a
+# write/verify failed or an ESP needs manual attention.
 
-VERSION="2.0.1"
+VERSION="2.1.0"
 PROG=${0##*/}
 
 LOADER_EFI="/boot/loader.efi"
@@ -24,6 +25,7 @@ PMBR="/boot/pmbr"
 BOOTCODE=""                         # gptzfsboot or gptboot; set after uname/rootfs
 
 MNT=""                              # private scratch mountpoint, never /mnt
+BACKUP=""                           # private backup dir, created on first backup
 EFI_STARTUP="startup.nsh"
 EFI_LOADERPATH="efi/freebsd/loader.efi"
 EFI_BOOTFILE=""                     # BOOTx64.efi (amd64) or bootaa64.efi (arm64)
@@ -31,13 +33,14 @@ EFI_BOOTPATH=""
 
 DRYRUN=0
 ASSUME_YES=0
-INIT_ESP=0                          # 1 only with --init-esp: allow reformat
+INIT_ESP=0                          # 1 only with --init-esp: allow formatting a blank ESP
 MOUNTED=0                           # 1 while WE hold a mount on $MNT
 work=""
 FAILURES=0                          # writes or verifies that failed
+ATTENTION=0                         # ESPs left alone that need a human
 
 EFI_MP=""; EFI_SELF_MOUNTED=0; EFI_REMOUNTED_RO=0   # per-disk EFI mount state
-EFI_REASON=""                                       # set by efi_current() on STALE
+EFI_REASON=""                                       # set by efi_check_dir() on mismatch
 
 C_RESET=""; C_BOLD=""; C_DIM=""; C_RED=""; C_GREEN=""; C_YELLOW=""; C_CYAN=""
 
@@ -51,15 +54,15 @@ Options:
   -n, --dry-run    Show what would be done; write nothing.
   -y, --yes        Do not prompt; apply the proposed plan (still non-
                    destructive unless --init-esp is also given).
-      --init-esp   Allow formatting an ESP that will not mount (amd64 only).
-                   DESTRUCTIVE: erases that partition. Off by default.
+      --init-esp   Allow formatting an ESP that holds no filesystem at all
+                   (amd64 only). DESTRUCTIVE. Off by default.
   -h, --help, -?   This help.
   -V, --version    Print version and exit.
 
 Run as root. Disks already up-to-date are skipped automatically. EFI loaders
-are updated in place with a backup and post-write verify; a partition is never
-formatted unless you pass --init-esp. Output is colored on a real terminal;
-set NO_COLOR=1 to disable.
+are updated in place with a backup (/var/backups) and post-write verify; a
+partition is never formatted unless you pass --init-esp and it is blank.
+Output is colored on a real terminal; set NO_COLOR=1 to disable.
 EOF
 }
 
@@ -69,7 +72,8 @@ die() {
 }
 
 # Restores mount state and removes the scratch dir/work file. Runs once on
-# any exit, including via the INT/TERM handlers below.
+# any exit, including via the signal handlers below. Backups are kept.
+# shellcheck disable=SC2329  # invoked via trap
 cleanup() {
 	if [ "$EFI_REMOUNTED_RO" -eq 1 ] && [ -n "$EFI_MP" ]; then
 		mount -u -o ro "$EFI_MP" 2>/dev/null
@@ -85,14 +89,17 @@ confirm() {
 	printf '\n%sType '\''YES'\'' to proceed, anything else to skip: %s' "$C_BOLD" "$C_RESET"
 	read -r _ans
 	[ "$_ans" = "YES" ] && return 0
-	printf '%sSkipped.%s\n' "$C_YELLOW" "$C_RESET"
+	warn "Skipped."
 	return 1
 }
 
-# Fixed-width colored label; padding applies to the label text only, so
-# columns stay aligned whether or not color is active.
-status_word() {  # $1 = label, $2 = color
-	printf '%s%-9s%s' "$2" "$1" "$C_RESET"
+ok()   { printf '%s%s%s\n' "$C_GREEN" "$1" "$C_RESET"; }
+warn() { printf '%s%s%s\n' "$C_YELLOW" "$1" "$C_RESET"; }
+dry()  { printf '  %s[dry-run] %s; nothing written.%s\n' "$C_YELLOW" "$1" "$C_RESET"; }
+
+fail() {  # $1 = message; counts toward the exit status
+	printf '%s%s%s\n' "$C_RED$C_BOLD" "$1" "$C_RESET" >&2
+	FAILURES=$((FAILURES + 1))
 }
 
 hr() {
@@ -104,9 +111,34 @@ section() {  # $1 = title
 	hr
 }
 
+step() {  # $1 = dev, $2 = what, $3 = part index
+	printf '\n%s== %s: %s (partition %s) ==%s\n' "$C_BOLD$C_CYAN" "$1" "$2" "$3" "$C_RESET"
+}
+
 # Aligned label/value row, label column fixed-width so values line up.
 info_line() {  # $1 = label, $2 = value
 	printf '  %s%-18s%s%s\n' "$C_DIM" "$1:" "$C_RESET" "$2"
+}
+
+# Scan result row. Padding applies to the status text only, so columns align
+# with or without color.
+scan_line() {  # $1 = kind, $2 = part, $3 = status, $4 = color, $5 = detail
+	printf '    %-12s (partition %s): %s%-9s%s- %s\n' "$1" "$2" "$4" "$3" "$C_RESET" "$5"
+}
+
+# Final summary + exit status, shared by the nothing-to-do and applied paths.
+finish() {  # $1 = success message
+	if [ "$FAILURES" -gt 0 ]; then
+		printf '%sDone, with %d failure(s): see the red lines above.%s\n' "$C_BOLD$C_RED" "$FAILURES" "$C_RESET"
+		exit 1
+	fi
+	if [ "$ATTENTION" -gt 0 ]; then
+		printf '%s%s; %d EFI partition(s) need manual attention (see above).%s\n' \
+			"$C_BOLD$C_YELLOW" "$1" "$ATTENTION" "$C_RESET"
+		exit 1
+	fi
+	printf '%s%s%s\n' "$C_BOLD$C_GREEN" "$1" "$C_RESET"
+	exit 0
 }
 
 do_mount() {  # $1 = device path, $2 = mount option string
@@ -127,15 +159,20 @@ do_umount() {
 # Mountpoint of an already-mounted ESP (checks both the raw provider and its
 # gpt label), or nothing if it isn't mounted.
 esp_mountpoint() {  # $1 = dev, $2 = part index
-	_pd="/dev/${1}p${2}"
 	_lbl=$(gpart show -l "$1" 2>/dev/null | awk -v p="$2" '$3==p{print $4; exit}')
 	_ld=""
 	[ -n "$_lbl" ] && [ -e "/dev/gpt/$_lbl" ] && _ld="/dev/gpt/$_lbl"
-	mount | awk -v a="$_pd" -v b="$_ld" '$1==a || (b!="" && $1==b){print $3; exit}'
+	mount | awk -v a="/dev/${1}p${2}" -v b="$_ld" '$1==a || (b!="" && $1==b){print $3; exit}'
 }
 
 mount_is_ro() {  # $1 = mountpoint
 	mount | awk -v mp="$1" '$3==mp{print; exit}' | grep -q 'read-only'
+}
+
+# Any filesystem/metadata fstyp(8) recognizes, empty if none. -u adds ZFS,
+# GELI etc., so a partition holding anything identifiable is never formatted.
+fs_type() {  # $1 = device path
+	fstyp -u "$1" 2>/dev/null
 }
 
 # 0 if the legacy bootcode matches $BOOTCODE, 1 if stale, 2 if undetermined.
@@ -150,42 +187,32 @@ legacy_current() {  # $1 = dev, $2 = part index
 	return "$_rc"
 }
 
-# 0 if both EFI loaders under a base dir match the source loader.
-efi_dir_matches() {  # $1 = base dir
+# 0 if both loaders under a base dir match $LOADER_EFI; else 1 with
+# EFI_REASON naming each stale/missing file (a boolean alone would mislead
+# the scan/verify text about which loader is the problem).
+efi_check_dir() {  # $1 = base dir
+	EFI_REASON=""
 	for _rel in "$EFI_BOOTPATH" "$EFI_LOADERPATH"; do
-		cmp -s "$LOADER_EFI" "${1}/${_rel}" 2>/dev/null || return 1
+		if [ ! -f "$1/$_rel" ]; then
+			EFI_REASON="${EFI_REASON:+$EFI_REASON; }${_rel##*/} is missing"
+		elif ! cmp -s "$LOADER_EFI" "$1/$_rel" 2>/dev/null; then
+			EFI_REASON="${EFI_REASON:+$EFI_REASON; }${_rel##*/} differs from $LOADER_EFI"
+		fi
 	done
-	return 0
+	[ -z "$EFI_REASON" ]
 }
 
-# 0 if the ESP loaders match, 1 if any differ/missing, 2 if unmountable. On a
-# 1, EFI_REASON names exactly which file(s) are stale/missing (a boolean
-# alone would mislead the scan text about which loader is the problem).
+# 0 if the ESP loaders match, 1 if any differ/missing, 2 if unmountable.
 efi_current() {  # $1 = dev, $2 = part index
 	_mp=$(esp_mountpoint "$1" "$2")
-	_self=0
-	if [ -z "$_mp" ]; then
-		do_mount "/dev/${1}p${2}" "ro,longnames" || return 2
-		_mp="$MNT"
-		_self=1
+	if [ -n "$_mp" ]; then
+		efi_check_dir "$_mp"
+		return
 	fi
-	EFI_REASON=""
-	_rc=0
-	for _rel in "$EFI_BOOTPATH" "$EFI_LOADERPATH"; do
-		_name=${_rel##*/}
-		if [ ! -f "${_mp}/${_rel}" ]; then
-			_frag="$_name is missing"
-		elif ! cmp -s "$LOADER_EFI" "${_mp}/${_rel}" 2>/dev/null; then
-			_frag="$_name differs from $LOADER_EFI"
-		else
-			_frag=""
-		fi
-		if [ -n "$_frag" ]; then
-			EFI_REASON="${EFI_REASON:+$EFI_REASON; }$_frag"
-			_rc=1
-		fi
-	done
-	[ "$_self" -eq 1 ] && do_umount
+	do_mount "/dev/${1}p${2}" "ro,longnames" || return 2
+	efi_check_dir "$MNT"
+	_rc=$?
+	do_umount
 	return "$_rc"
 }
 
@@ -222,45 +249,72 @@ efi_release() {
 	EFI_MP=""; EFI_SELF_MOUNTED=0; EFI_REMOUNTED_RO=0
 }
 
-# Copies the loaders onto an already-mounted ESP ($EFI_MP), backing up first.
-efi_apply_inplace() {  # $1 = dev, $2 = part index
-	_stamp="/tmp/${1}p${2}"
-	for _rel in "$EFI_BOOTPATH" "$EFI_LOADERPATH"; do
-		_tgt="${EFI_MP}/${_rel}"
-		_dir=${_tgt%/*}
-		[ -d "$_dir" ] || mkdir -p "$_dir" || die "mkdir $_dir failed"
-		_base=${_rel##*/}
+# Backs up an ESP file into a private 0700 dir under /var/backups: survives
+# the reboot where a bad loader would be noticed, and a fixed /tmp name would
+# let a local user symlink-redirect root's cp.
+backup_file() {  # $1 = file, $2 = backup name
+	if [ -z "$BACKUP" ]; then
+		BACKUP=$(mktemp -d "/var/backups/${PROG%.sh}.XXXXXX") \
+			|| { fail "cannot create backup dir in /var/backups"; return 1; }
+	fi
+	cp -p "$1" "$BACKUP/$2" || { fail "backup of $1 failed"; return 1; }
+	printf '  %sbacked up %s -> %s/%s%s\n' "$C_DIM" "$1" "$BACKUP" "$2" "$C_RESET"
+}
+
+# Installs the loaders + startup.nsh onto the ESP at $EFI_MP, backing up any
+# existing file first. Copy-then-rename so an interrupted or ENOSPC copy
+# leaves the old loader bootable. 1 (already counted) on any failure.
+efi_apply() {  # $1 = dev, $2 = part index
+	for _rel in "$EFI_BOOTPATH" "$EFI_LOADERPATH" "efi/boot/$EFI_STARTUP"; do
+		_tgt="$EFI_MP/$_rel"
+		mkdir -p "${_tgt%/*}" || { fail "mkdir ${_tgt%/*} failed"; return 1; }
 		if [ -f "$_tgt" ]; then
-			cp -p "$_tgt" "${_stamp}-${_base}.old" || die "backup $_tgt failed"
-			printf '  %sbacked up %s -> %s-%s.old%s\n' "$C_DIM" "$_tgt" "$_stamp" "$_base" "$C_RESET"
+			backup_file "$_tgt" "${1}p${2}-${_rel##*/}.old" || return 1
 		fi
-		cp "$LOADER_EFI" "$_tgt" || die "cp to $_tgt failed"
+		if ! case ${_rel##*/} in
+			"$EFI_STARTUP") printf '%s\n' "$EFI_BOOTFILE" > "$_tgt.new" ;;
+			*) cp "$LOADER_EFI" "$_tgt.new" ;;
+		esac || ! mv -f "$_tgt.new" "$_tgt"; then
+			rm -f "$_tgt.new"
+			fail "writing $_tgt failed; previous file left in place"
+			return 1
+		fi
 		printf '  %swrote %s%s\n' "$C_DIM" "$_tgt" "$C_RESET"
 	done
-	_nsh="${EFI_MP}/efi/boot/${EFI_STARTUP}"
-	[ -f "$_nsh" ] && cp -p "$_nsh" "${_stamp}-${EFI_STARTUP}.old"
-	printf '%s\n' "$EFI_BOOTFILE" > "$_nsh" || die "write $_nsh failed"
 }
 
-# Destructive: formats an unmountable ESP and installs the loaders. Only
-# reached with --init-esp; leaves the ESP mounted on $MNT for verify.
-efi_apply_format() {  # $1 = dev, $2 = part index
+# newfs_msdos options for an ESP. Bare -F 32 auto-sizes clusters (16K at
+# 260M) below FAT32's 65525-cluster minimum; bsdinstall's -c 1 fits. FAT16
+# only when even 1-sector clusters fall short (<~33M 512n, <~258M 4Kn).
+esp_newfs_opts() {  # $1 = device path
+	# shellcheck disable=SC2046  # split diskinfo's sectorsize/sectors into $1 $2
+	set -- $(diskinfo "$1" 2>/dev/null | awk '{print $2, $4}')
+	[ -n "$2" ] || return 1
+	# clusters ~= (sectors - 32 reserved) / (1 + 2 FATs * 4 B / sectorsize);
+	# 66000 leaves margin over 65525 for the estimate's rounding.
+	if [ $(( ($2 - 32) * $1 / ($1 + 8) )) -ge 66000 ]; then
+		printf '%s\n' '-F 32 -c 1 -L EFISYS'
+	else
+		printf '%s\n' '-F 16 -L EFISYS'
+	fi
+}
+
+# Destructive: formats a blank ESP and mounts it on $MNT as the EFI target.
+# Re-checks fstyp: the disk may have changed since the scan and the prompt.
+efi_format() {  # $1 = dev, $2 = part index
 	_path="/dev/${1}p${2}"
-	newfs_msdos -F 32 "$_path" || die "newfs_msdos $_path failed"
-	do_mount "$_path" "rw,longnames" || die "mount $_path failed after newfs"
-	for _rel in "$EFI_BOOTPATH" "$EFI_LOADERPATH"; do
-		_tgt="${MNT}/${_rel}"
-		mkdir -p "${_tgt%/*}" || die "mkdir failed"
-		cp "$LOADER_EFI" "$_tgt" || die "cp to $_tgt failed"
-	done
-	printf '%s\n' "$EFI_BOOTFILE" > "${MNT}/efi/boot/${EFI_STARTUP}" \
-		|| die "write startup.nsh failed"
+	_fs=$(fs_type "$_path")
+	[ -z "$_fs" ] || { fail "refusing to format $_path: it now holds $_fs"; return 1; }
+	_opts=$(esp_newfs_opts "$_path") || { fail "cannot read size of $_path"; return 1; }
+	# shellcheck disable=SC2086  # $_opts is several options
+	newfs_msdos $_opts "$_path" || { fail "newfs_msdos $_path failed"; return 1; }
+	do_mount "$_path" "rw,longnames" || { fail "mount $_path failed after newfs"; return 1; }
+	EFI_MP="$MNT"; EFI_SELF_MOUNTED=1; EFI_REMOUNTED_RO=0
 }
 
-# Calm guidance for an unmountable ESP when --init-esp was not given.
+# Guidance for a blank ESP when formatting is not allowed this run.
 efi_init_guidance() {  # $1 = dev, $2 = part index
-	printf '%sEFI partition %sp%s is not a mountable FAT filesystem.%s\n' \
-		"$C_YELLOW" "$1" "$2" "$C_RESET"
+	warn "EFI partition ${1}p${2} holds no filesystem."
 	printf 'Skipping it (safe default: this script will not format a disk).\n'
 	if [ "$arch" != "amd64" ]; then
 		printf 'On %s the ESP may also hold board firmware or DTBs; automated\n' "$arch"
@@ -269,7 +323,8 @@ efi_init_guidance() {  # $1 = dev, $2 = part index
 		printf 'If you are certain this ESP is FreeBSD-only and should be\n'
 		printf 'initialized, re-run with --init-esp, or do it by hand:\n'
 	fi
-	printf '  newfs_msdos -F 32 /dev/%sp%s\n' "$1" "$2"
+	_opts=$(esp_newfs_opts "/dev/${1}p${2}") || _opts="-F 32 -c 1"
+	printf '  newfs_msdos %s /dev/%sp%s\n' "$_opts" "$1" "$2"
 	printf '  mount -t msdosfs /dev/%sp%s /mnt\n' "$1" "$2"
 	printf '  mkdir -p /mnt/efi/boot /mnt/efi/freebsd\n'
 	printf '  cp %s /mnt/%s\n' "$LOADER_EFI" "$EFI_BOOTPATH"
@@ -278,99 +333,98 @@ efi_init_guidance() {  # $1 = dev, $2 = part index
 }
 
 update_legacy() {  # $1 = dev, $2 = part index
-	printf '\n%s== %s: legacy boot code (partition %s) ==%s\n' \
-		"$C_BOLD$C_CYAN" "$1" "$2" "$C_RESET"
+	step "$1" "legacy boot code" "$2"
 	if [ ! -r "$PMBR" ] || [ ! -r "$BOOTCODE" ]; then
-		printf '%sSkipping: missing %s or %s.%s\n' "$C_YELLOW" "$PMBR" "$BOOTCODE" "$C_RESET" >&2
+		warn "Skipping: missing $PMBR or $BOOTCODE." >&2
 		return 0
 	fi
 	printf 'Plan:\n  gpart bootcode -b %s -p %s -i %s %s\n' "$PMBR" "$BOOTCODE" "$2" "$1"
 	confirm || return 0
 	if [ "$DRYRUN" -eq 1 ]; then
-		printf '  %s[dry-run] command shown above; nothing written.%s\n' "$C_YELLOW" "$C_RESET"
+		dry "command shown above"
 		return 0
 	fi
 	if ! gpart bootcode -b "$PMBR" -p "$BOOTCODE" -i "$2" "$1"; then
-		printf '%sFAILED to write legacy boot code on %s.%s\n' "$C_RED$C_BOLD" "$1" "$C_RESET" >&2
-		FAILURES=$((FAILURES + 1))
-		return 0
-	fi
-	if legacy_current "$1" "$2"; then
-		printf '%sLegacy boot code updated and verified on %s.%s\n' "$C_GREEN" "$1" "$C_RESET"
+		fail "FAILED to write legacy boot code on $1."
+	elif legacy_current "$1" "$2"; then
+		ok "Legacy boot code updated and verified on $1."
 	else
-		printf '%sWARNING: post-write verify FAILED on %s.%s\n' "$C_RED$C_BOLD" "$1" "$C_RESET" >&2
-		FAILURES=$((FAILURES + 1))
+		fail "WARNING: post-write verify FAILED on $1."
 	fi
 }
 
 update_efi() {  # $1 = dev, $2 = part index, $3 = emode (inplace|init)
-	printf '\n%s== %s: EFI system partition (partition %s) ==%s\n' \
-		"$C_BOLD$C_CYAN" "$1" "$2" "$C_RESET"
+	step "$1" "EFI system partition" "$2"
 
 	if [ "$3" = "init" ]; then
 		if [ "$INIT_ESP" -eq 0 ] || [ "$arch" != "amd64" ]; then
 			efi_init_guidance "$1" "$2"
+			ATTENTION=$((ATTENTION + 1))
 			return 0
 		fi
 		printf '%sDESTRUCTIVE: formatting /dev/%sp%s erases everything on it.%s\n' \
 			"$C_RED$C_BOLD" "$1" "$2" "$C_RESET"
-		printf 'Only continue if this ESP holds no other OS boot files.\n'
-		printf 'Plan:\n  newfs_msdos -F 32 /dev/%sp%s\n  install loaders\n' "$1" "$2"
+		printf 'fstyp found no filesystem on it; continue only if that is expected.\n'
+		_opts=$(esp_newfs_opts "/dev/${1}p${2}") || _opts="(size unknown)"
+		printf 'Plan:\n  newfs_msdos %s /dev/%sp%s\n  install loaders\n' "$_opts" "$1" "$2"
 		confirm || return 0
 		if [ "$DRYRUN" -eq 1 ]; then
-			printf '  %s[dry-run] would format and install; nothing written.%s\n' "$C_YELLOW" "$C_RESET"
+			dry "would format and install"
 			return 0
 		fi
-		efi_apply_format "$1" "$2"
-		efi_dir_matches "$MNT"
-		_ok=$?
-		do_umount
-		if [ "$_ok" -eq 0 ]; then
-			printf '%sESP initialized and loaders verified on %s.%s\n' "$C_GREEN" "$1" "$C_RESET"
-		else
-			printf '%sWARNING: verify FAILED after init on %s.%s\n' "$C_RED$C_BOLD" "$1" "$C_RESET" >&2
-			FAILURES=$((FAILURES + 1))
+		efi_format "$1" "$2" || return 0
+		_done="ESP initialized"
+	else
+		if ! efi_writable_mount "$1" "$2"; then
+			fail "Could not get a writable ESP mount; skipping $1."
+			return 0
 		fi
-		return 0
+		if [ "$EFI_SELF_MOUNTED" -eq 1 ]; then
+			printf 'Target: %s  (/dev/%sp%s)  [mounted by script]\n' "$EFI_MP" "$1" "$2"
+		else
+			printf 'Target: %s  [already mounted (write-through)]\n' "$EFI_MP"
+		fi
+		printf 'Plan: back up and overwrite in place:\n'
+		printf '  %s/%s\n' "$EFI_MP" "$EFI_BOOTPATH" "$EFI_MP" "$EFI_LOADERPATH"
+		if ! confirm; then
+			efi_release
+			return 0
+		fi
+		if [ "$DRYRUN" -eq 1 ]; then
+			dry "would back up and copy loaders"
+			efi_release
+			return 0
+		fi
+		_done="EFI loaders updated"
 	fi
 
-	if ! efi_writable_mount "$1" "$2"; then
-		printf '%sCould not get a writable ESP mount; skipping %s.%s\n' "$C_YELLOW" "$1" "$C_RESET" >&2
-		FAILURES=$((FAILURES + 1))
-		return 0
-	fi
-	_where="already mounted (write-through)"
-	if [ "$EFI_SELF_MOUNTED" -eq 1 ]; then
-		_where="mounted by script"
-		printf 'Target: %s  (/dev/%sp%s)  [%s]\n' "$EFI_MP" "$1" "$2" "$_where"
-	else
-		printf 'Target: %s  [%s]\n' "$EFI_MP" "$_where"
-	fi
-	printf 'Plan: back up and overwrite in place:\n'
-	for _rel in "$EFI_BOOTPATH" "$EFI_LOADERPATH"; do
-		printf '  %s/%s\n' "$EFI_MP" "$_rel"
-	done
-	if ! confirm; then
+	if ! efi_apply "$1" "$2"; then
 		efi_release
 		return 0
 	fi
-	if [ "$DRYRUN" -eq 1 ]; then
-		printf '  %s[dry-run] would back up and copy loaders; nothing written.%s\n' "$C_YELLOW" "$C_RESET"
-		efi_release
-		return 0
-	fi
-	efi_apply_inplace "$1" "$2"
-	efi_dir_matches "$EFI_MP"
+	efi_check_dir "$EFI_MP"
 	_ok=$?
 	efi_release
 	if [ "$_ok" -eq 0 ]; then
-		printf '%sEFI loaders updated and verified on %s.%s\n' "$C_GREEN" "$1" "$C_RESET"
+		ok "$_done and verified on $1."
 	else
-		printf '%sWARNING: post-write verify FAILED on %s; backups are in /tmp.%s\n' \
-			"$C_RED$C_BOLD" "$1" "$C_RESET" >&2
-		FAILURES=$((FAILURES + 1))
+		fail "WARNING: post-write verify FAILED on $1 ($EFI_REASON)${BACKUP:+; backups in $BACKUP}."
 	fi
 }
+
+# Root tool: fixed PATH. A VS Code terminal's PATH lists /compat/linux/* first,
+# whose Linux uname/mount/stat/awk break every parse below.
+PATH=/sbin:/bin:/usr/sbin:/usr/bin
+export PATH
+# Still not FreeBSD = started by a Linux-ABI shell, where the linuxulator maps
+# /bin, /usr/bin to /compat/linux first. Re-exec under native /rescue/sh (no
+# /compat/linux shadow); guard var stops a loop.
+if [ "$(uname -s)" != "FreeBSD" ]; then
+	if [ -z "${ZFS_UPDATE_BOOT_REEXEC:-}" ] && [ -x /rescue/sh ]; then
+		ZFS_UPDATE_BOOT_REEXEC=1 exec /rescue/sh "$0" "$@"
+	fi
+	die "running under Linux emulation; run from a native FreeBSD shell" 1
+fi
 
 while [ $# -gt 0 ]; do
 	case $1 in
@@ -414,20 +468,20 @@ esac
 EFI_BOOTPATH="efi/boot/${EFI_BOOTFILE}"
 
 # Private scratch mountpoint, never /mnt, so a killed prior run can't block
-# this one. INT/TERM call exit explicitly so the EXIT trap fires exactly
+# this one. Signal traps call exit explicitly so the EXIT trap fires exactly
 # once and actually stops the script, rather than resuming after cleanup.
 MNT=$(mktemp -d -t "${PROG%.sh}.mnt") || die "mktemp -d failed" 1
 trap cleanup EXIT
+trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
 printf '%s%s v%s%s\n' "$C_BOLD" "$PROG" "$VERSION" "$C_RESET"
 if [ "$INIT_ESP" -eq 1 ]; then
 	printf '\n%s%s!! --init-esp is ACTIVE for this run !!%s\n' "$C_BOLD" "$C_RED" "$C_RESET"
-	printf '%sIf an EFI partition will not mount, it will be FORMATTED (erasing its\n' "$C_YELLOW"
-	printf 'current contents) before the loaders are installed. This only applies\n'
-	printf 'to a partition that is currently unmountable; mountable ESPs are always\n'
-	printf 'updated in place, never reformatted.%s\n' "$C_RESET"
+	printf '%sAn EFI partition holding no filesystem at all will be FORMATTED\n' "$C_YELLOW"
+	printf 'before the loaders are installed. Mountable ESPs are always updated\n'
+	printf 'in place, and an ESP with a damaged filesystem is never formatted.%s\n' "$C_RESET"
 else
 	printf 'Safe by default: in-place loader updates with backups; no partition is\n'
 	printf 'formatted unless you pass --init-esp.\n'
@@ -438,7 +492,6 @@ fi
 rootfs=$(mount | awk '$3=="/"{print $4; exit}' | tr -d '()' | awk -F, '{print $1}')
 if [ "$arch" = "amd64" ]; then
 	case $rootfs in
-		zfs) BOOTCODE="/boot/gptzfsboot" ;;
 		ufs) BOOTCODE="/boot/gptboot" ;;
 		*) BOOTCODE="/boot/gptzfsboot" ;;
 	esac
@@ -483,40 +536,44 @@ for dev in $gpt_devices; do
 
 	if [ -n "$bpart" ] && [ -n "$BOOTCODE" ]; then
 		if [ ! -r "$BOOTCODE" ]; then
-			printf '    freebsd-boot (partition %s): %s- %s not found on this system\n' \
-				"$bpart" "$(status_word unknown "$C_YELLOW")" "$BOOTCODE"
+			scan_line freebsd-boot "$bpart" unknown "$C_YELLOW" "$BOOTCODE not found on this system"
 		else
 			legacy_current "$dev" "$bpart"
 			case $? in
-				0) printf '    freebsd-boot (partition %s): %s- matches %s\n' \
-					"$bpart" "$(status_word current "$C_GREEN")" "$BOOTCODE" ;;
-				1) printf '    freebsd-boot (partition %s): %s- on-disk code differs from %s\n' \
-					"$bpart" "$(status_word STALE "$C_RED")" "$BOOTCODE"
+				0) scan_line freebsd-boot "$bpart" current "$C_GREEN" "matches $BOOTCODE" ;;
+				1) scan_line freebsd-boot "$bpart" STALE "$C_RED" "on-disk code differs from $BOOTCODE"
 					nboot=1 ;;
-				*) printf '    freebsd-boot (partition %s): %s- could not read the partition to compare\n' \
-					"$bpart" "$(status_word unknown "$C_YELLOW")" ;;
+				*) scan_line freebsd-boot "$bpart" unknown "$C_YELLOW" "could not read the partition to compare" ;;
 			esac
 		fi
 	elif [ -n "$bpart" ]; then
-		printf '    freebsd-boot (partition %s): %s- %s is EFI-only, legacy bootcode is not used\n' \
-			"$bpart" "$(status_word n/a "$C_DIM")" "$arch"
+		scan_line freebsd-boot "$bpart" n/a "$C_DIM" "$arch is EFI-only, legacy bootcode is not used"
 	fi
 
 	if [ -n "$epart" ]; then
 		if [ ! -r "$LOADER_EFI" ]; then
-			printf '    efi          (partition %s): %s- %s not found on this system\n' \
-				"$epart" "$(status_word unknown "$C_YELLOW")" "$LOADER_EFI"
+			scan_line efi "$epart" unknown "$C_YELLOW" "$LOADER_EFI not found on this system"
 		else
 			efi_current "$dev" "$epart"
 			case $? in
-				0) printf '    efi          (partition %s): %s- matches %s\n' \
-					"$epart" "$(status_word current "$C_GREEN")" "$LOADER_EFI" ;;
-				1) printf '    efi          (partition %s): %s- %s\n' \
-					"$epart" "$(status_word STALE "$C_RED")" "$EFI_REASON"
+				0) scan_line efi "$epart" current "$C_GREEN" "matches $LOADER_EFI" ;;
+				1) scan_line efi "$epart" STALE "$C_RED" "$EFI_REASON"
 					emode="inplace" ;;
-				2) printf '    efi          (partition %s): %s- the ESP will not mount\n' \
-					"$epart" "$(status_word unknown "$C_YELLOW")"
-					emode="init" ;;
+				*)
+					# Unmountable: only a blank partition may be offered
+					# for init; a damaged FAT or foreign data is left alone.
+					_fs=$(fs_type "/dev/${dev}p${epart}")
+					if [ -z "$_fs" ]; then
+						scan_line efi "$epart" BLANK "$C_YELLOW" "no filesystem; needs initializing"
+						emode="init"
+					else
+						_hint="wipe it by hand if it is leftover data"
+						[ "$_fs" = "msdosfs" ] && _hint="check it with fsck_msdosfs"
+						scan_line efi "$epart" unknown "$C_YELLOW" \
+							"holds $_fs but will not mount; not touching it ($_hint)"
+						ATTENTION=$((ATTENTION + 1))
+					fi
+					;;
 			esac
 		fi
 	fi
@@ -532,8 +589,8 @@ for dev in $gpt_devices; do
 done
 
 if [ "$needing" -eq 0 ]; then
-	printf '\n%sAll boot code is current. Nothing to do.%s\n' "$C_GREEN" "$C_RESET"
-	exit 0
+	printf '\n'
+	finish "All updatable boot code is current. Nothing to do."
 fi
 
 section "Proposed changes ($needing disk(s) need updates)"
@@ -543,11 +600,14 @@ while IFS='|' read -r dev bpart epart nboot emode <&3; do
 	case $emode in
 		inplace) printf '    - update EFI loaders in place (backup + verify)\n' ;;
 		init)
-			if [ "$INIT_ESP" -eq 1 ] && [ "$arch" = "amd64" ]; then
-				printf '    %s- FORMAT the EFI partition and install loaders (--init-esp)%s\n' \
+			if [ "$arch" != "amd64" ]; then
+				printf '    %s- skip blank EFI partition (initialize by hand on %s)%s\n' \
+					"$C_YELLOW" "$arch" "$C_RESET"
+			elif [ "$INIT_ESP" -eq 1 ]; then
+				printf '    %s- FORMAT the blank EFI partition and install loaders (--init-esp)%s\n' \
 					"$C_RED$C_BOLD" "$C_RESET"
 			else
-				printf '    %s- skip EFI partition: not mountable (re-run with --init-esp to format it)%s\n' \
+				printf '    %s- skip blank EFI partition (re-run with --init-esp to format it)%s\n' \
 					"$C_YELLOW" "$C_RESET"
 			fi
 			;;
@@ -562,16 +622,9 @@ printf '\n  %sPool and data partitions are not touched.%s\n' "$C_DIM" "$C_RESET"
 section "Applying updates"
 while IFS='|' read -r dev bpart epart nboot emode <&3; do
 	[ "$nboot" = "1" ] && update_legacy "$dev" "$bpart"
-	case $emode in
-		inplace) update_efi "$dev" "$epart" "inplace" ;;
-		init) update_efi "$dev" "$epart" "init" ;;
-	esac
+	[ "$emode" != "none" ] && update_efi "$dev" "$epart" "$emode"
 done 3< "$work"
 
 printf '\n'
 hr
-if [ "$FAILURES" -gt 0 ]; then
-	printf '%sDone, with %d failure(s): see the FAILED lines above.%s\n' "$C_BOLD$C_RED" "$FAILURES" "$C_RESET"
-	exit 1
-fi
-printf '%sDone.%s\n' "$C_BOLD$C_GREEN" "$C_RESET"
+finish "Done."
