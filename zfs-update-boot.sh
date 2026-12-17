@@ -1,6 +1,6 @@
 #!/bin/sh
 #
-# zfs-update-boot.sh - Inspect and safely update GPT boot code on FreeBSD.
+# dtl-bin/zfs-update-boot.sh - Inspect and safely update GPT boot code on FreeBSD.
 # For FreeBSD 14+, amd64 and arm64 GPT systems.
 #
 # Never formats a partition unless --init-esp is given (the only destructive
@@ -13,9 +13,10 @@
 # --init-esp is amd64-only since arm64 ESPs may also hold board firmware/DTBs.
 #
 # Run as root. --dry-run previews everything and writes nothing. Color is
-# used on a real terminal only (set NO_COLOR=1 to disable).
+# used on a real terminal only (set NO_COLOR=1 to disable). A failed write or
+# verify makes the run end "Done, with failures" and exit 1.
 
-VERSION="2.0.0"
+VERSION="2.0.1"
 PROG=${0##*/}
 
 LOADER_EFI="/boot/loader.efi"
@@ -33,6 +34,7 @@ ASSUME_YES=0
 INIT_ESP=0                          # 1 only with --init-esp: allow reformat
 MOUNTED=0                           # 1 while WE hold a mount on $MNT
 work=""
+FAILURES=0                          # writes or verifies that failed
 
 EFI_MP=""; EFI_SELF_MOUNTED=0; EFI_REMOUNTED_RO=0   # per-disk EFI mount state
 EFI_REASON=""                                       # set by efi_current() on STALE
@@ -290,12 +292,14 @@ update_legacy() {  # $1 = dev, $2 = part index
 	fi
 	if ! gpart bootcode -b "$PMBR" -p "$BOOTCODE" -i "$2" "$1"; then
 		printf '%sFAILED to write legacy boot code on %s.%s\n' "$C_RED$C_BOLD" "$1" "$C_RESET" >&2
+		FAILURES=$((FAILURES + 1))
 		return 0
 	fi
 	if legacy_current "$1" "$2"; then
 		printf '%sLegacy boot code updated and verified on %s.%s\n' "$C_GREEN" "$1" "$C_RESET"
 	else
 		printf '%sWARNING: post-write verify FAILED on %s.%s\n' "$C_RED$C_BOLD" "$1" "$C_RESET" >&2
+		FAILURES=$((FAILURES + 1))
 	fi
 }
 
@@ -325,12 +329,14 @@ update_efi() {  # $1 = dev, $2 = part index, $3 = emode (inplace|init)
 			printf '%sESP initialized and loaders verified on %s.%s\n' "$C_GREEN" "$1" "$C_RESET"
 		else
 			printf '%sWARNING: verify FAILED after init on %s.%s\n' "$C_RED$C_BOLD" "$1" "$C_RESET" >&2
+			FAILURES=$((FAILURES + 1))
 		fi
 		return 0
 	fi
 
 	if ! efi_writable_mount "$1" "$2"; then
 		printf '%sCould not get a writable ESP mount; skipping %s.%s\n' "$C_YELLOW" "$1" "$C_RESET" >&2
+		FAILURES=$((FAILURES + 1))
 		return 0
 	fi
 	_where="already mounted (write-through)"
@@ -362,6 +368,7 @@ update_efi() {  # $1 = dev, $2 = part index, $3 = emode (inplace|init)
 	else
 		printf '%sWARNING: post-write verify FAILED on %s; backups are in /tmp.%s\n' \
 			"$C_RED$C_BOLD" "$1" "$C_RESET" >&2
+		FAILURES=$((FAILURES + 1))
 	fi
 }
 
@@ -378,6 +385,7 @@ while [ $# -gt 0 ]; do
 	esac
 	shift
 done
+[ $# -eq 0 ] || die "unexpected argument: $1" 2
 
 [ "$(id -u)" -eq 0 ] || die "must be run as root" 1
 command -v gpart >/dev/null 2>&1 || die "gpart not found" 1
@@ -462,7 +470,8 @@ needing=0
 section "Scanning GPT boot status (read-only)"
 for dev in $gpt_devices; do
 	show=$(gpart show "$dev")
-	printf '%s\n' "$show" | grep -q ' freebsd-zfs ' || continue
+	# A disk holding a FreeBSD root: ZFS (gptzfsboot) or UFS (gptboot)
+	printf '%s\n' "$show" | grep -qE ' freebsd-(zfs|ufs) ' || continue
 
 	bpart=$(printf '%s\n' "$show" | awk '/ freebsd-boot /{print $3; exit}')
 	epart=$(printf '%s\n' "$show" | awk '/ efi /{print $3; exit}')
@@ -561,4 +570,8 @@ done 3< "$work"
 
 printf '\n'
 hr
+if [ "$FAILURES" -gt 0 ]; then
+	printf '%sDone, with %d failure(s): see the FAILED lines above.%s\n' "$C_BOLD$C_RED" "$FAILURES" "$C_RESET"
+	exit 1
+fi
 printf '%sDone.%s\n' "$C_BOLD$C_GREEN" "$C_RESET"
