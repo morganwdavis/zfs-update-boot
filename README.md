@@ -8,3 +8,7 @@ _Designed by Morgan Davis for use with FreeBSD 14 or later._
 Both the legacy freebsd-boot and efi partitions can be updated.
 
 EFI updates are only offered if the existing installed boot code differs from the latest loader.efi file.
+
+See my blog article about this script for more details:
+
+https://www.morgandavis.net/post/updating-zfs-boot-code-on-freebsd
